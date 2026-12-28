@@ -1,0 +1,31 @@
+# 第三方组件与许可声明
+
+`Gnoix-ThreeAppBypassPlugin` 按 **GNU Affero General Public License v3.0（AGPL-3.0）** 分发，详见 [LICENSE](./LICENSE)。
+
+本插件为 Gnoix 的无界面后台能力插件，仅用于在受支持设备上移除免费开发者描述文件写入的 `com.apple.installd.validatedByFreeProfile` 扩展属性，不包含任何界面、RemoteCall、VFS、字体/OTA 或其他 lara 附加功能。
+
+## 上游来源与修改说明
+
+1. **Ping-2o/lara-f2** — https://github.com/Ping-2o/lara-f2
+   - 许可：GNU AGPL-3.0
+   - 用途：数据型 ANE F2 内核读写、签名 Profile 拉取/验签、沙盒逃逸、APFS ownership 修改与 3 App 限制移除逻辑的基础实现。
+   - 本仓库对其做了面向 Gnoix 插件宿主的裁剪与修改：移除 UI、RemoteCall、VFS、字体、OTA、System Tweaks、文件管理器、App Decrypt 等模块；去除 arm64e 专属 XPACI 内联指令依赖；增加宿主能力注册、Profile 后台拉取/缓存、APFS 属主恢复、错误检查与目录隔离等修改。修改后的完整源码位于本仓库 `Sources/` 下。
+
+2. **Terminus 衍生部分（lara-f2 `terminus_backend` / sealed template 相关代码）**
+   - 许可：GNU GPL-3.0（Gnoix 宿主与 lara-f2 采用 AGPL-3.0，按其第 13 条与 GPL-3.0 组合使用）
+   - 原始声明见 [`Sources/Licenses/LICENSE_Terminus_GPL-3.0.txt`](./Sources/Licenses/LICENSE_Terminus_GPL-3.0.txt) 与 [`Sources/Licenses/NOTICE_Terminus.txt`](./Sources/Licenses/NOTICE_Terminus.txt)。
+
+3. **Gnoix / GnoixPluginKit**
+   - 插件运行时契约来自 Gnoix 的 `GnoixPluginKit`（MIT 许可）。
+   - 宿主侧自动触发逻辑、设置入口与新的能力接口位于 Gnoix 宿主工程，插件依赖 Gnoix 宿主 Build 227+。
+
+## 安全与合规提示
+
+- 本项目包含针对 Apple iOS 27.0–27.2.1 的公开安全研究代码与内核读写/沙盒逃逸逻辑，可能触发设备重启、系统不稳定或安全风险。
+- 本项目按“现状”提供，不提供任何明示或暗示担保。请仅在你有权测试的设备与系统上使用。
+- 不得将本项目用于绕过账号授权、盗版分发或其它违法用途。
+- 分发 `.gnoixplugin` 等构建产物时，请同时遵守 AGPL-3.0 与 GPL-3.0 的对应源码提供义务。
+
+## 对应源码
+
+完整对应源码见本仓库：https://github.com/oilycn/Gnoix-ThreeAppBypassPlugin

@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Build outputs
+build/
+dist/
+DerivedData/
+*.xcarchive
+*.ipa
+*.gnoixplugin
+*.framework
+*.dSYM
+*.xcuserstate
+xcuserdata/
+
+# Secrets
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.env
+!*.example.env
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>GnoixPluginID</key>
+	<string>threeappbypass</string>
+	<key>GnoixPluginName</key>
+	<string>3 App 自动突破</string>
+	<key>GnoixPluginEntryClass</key>
+	<string>GnoixThreeAppBypassPlugin</string>
+	<key>GnoixPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>GnoixPluginDescription</key>
+	<string>无界面后台插件：免费 Apple ID 安装超过 3 应用上限时自动执行突破并重试安装；仅此功能，基于 lara-f2 最小内核读写/沙盒逃逸链路，支持 iOS 27.0–27.2.1。</string>
+	<key>GnoixPluginUpdateURL</key>
+	<string>https://update.gnoix.com/plugins/index.json</string>
+	<key>GnoixPluginMinIOSVersion</key>
+	<string>27.0</string>
+</dict>
+</plist>
