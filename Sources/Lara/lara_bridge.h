@@ -46,6 +46,9 @@ void ds_kwrite32(uint64_t address, uint32_t value);
 int sbx_escape(uint64_t self_proc);
 void sbx_setlogcallback(ds_log_callback_t callback);
 int apfs_own(const char *filename, uid_t uid, gid_t gid);
+int apfs_mod(const char *filename, mode_t mode);
+int apfs_get_flags(const char *filename, uint32_t *out_flags);
+int apfs_set_flags(const char *filename, uint32_t flags);
 
 // Profile 查询/加载
 const char *lara_profile_current_machine(void);

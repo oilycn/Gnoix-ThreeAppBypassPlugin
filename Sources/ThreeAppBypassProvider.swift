@@ -561,6 +561,35 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         }
     }
 
+    private static func restoreBundleMetadata(
+        path: String,
+        uid: uid_t,
+        gid: gid_t,
+        mode: mode_t,
+        flags: UInt32,
+        restoreFlags: Bool
+    ) -> Bool {
+        var ok = true
+        if uid != 501 || gid != 501 {
+            ok = path.withCString { apfs_own($0, uid, gid) } == 0
+        }
+        let modOK = path.withCString { apfs_mod($0, mode) } == 0
+        ok = ok && modOK
+        if restoreFlags {
+            let flagOK = path.withCString { apfs_set_flags($0, flags) } == 0
+            ok = ok && flagOK
+        }
+        if ok {
+            var st = stat()
+            ok = stat(path, &st) == 0 &&
+                st.st_uid == uid &&
+                st.st_gid == gid &&
+                st.st_mode == mode &&
+                (!restoreFlags || UInt32(st.st_flags) == flags)
+        }
+        return ok
+    }
+
     private static func performXattrRemoval() -> [AppResult] {
         let fm = FileManager.default
         let roots = [
@@ -622,19 +651,44 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                     }
                     let originalUID = uid_t(pathStat.st_uid)
                     let originalGID = gid_t(pathStat.st_gid)
+                    let originalMode = mode_t(pathStat.st_mode)
+                    let originalFlags = UInt32(pathStat.st_flags)
+                    // UF_IMMUTABLE / UF_APPEND / SF_IMMUTABLE / SF_APPEND / SF_RESTRICTED
+                    let blockingFlagMask: UInt32 = 0x0000_0002 | 0x0000_0004 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000
+                    let flagsToClear = originalFlags & blockingFlagMask
 
                     let ownResult = bundlePath.withCString { path in
                         apfs_own(path, uid_t(501), gid_t(501))
                     }
-                    if ownResult != 0 {
-                        var restoreOK = true
-                        if originalUID != 501 || originalGID != 501 {
-                            restoreOK = bundlePath.withCString { path in
-                                apfs_own(path, originalUID, originalGID)
-                            } == 0
+                    // lara-f2 PR #169：部分 App 目录带有阻止 xattr 修改的 APFS 权限/immutable 标志，
+                    // 仅 chown 仍会 removexattr EPERM；必须同时把目录 mode 设为可写 0755 再移除。
+                    let modResult: Int32 = ownResult == 0 ? bundlePath.withCString { path in
+                        apfs_mod(path, mode_t(S_IFDIR | 0o755))
+                    } : -1
+                    var flagsChanged = false
+                    if ownResult == 0 && modResult == 0 && flagsToClear != 0 {
+                        let newFlags = originalFlags & ~flagsToClear
+                        let flagResult = bundlePath.withCString { path in
+                            apfs_set_flags(path, newFlags)
                         }
-                        let suffix = restoreOK ? "" : "；恢复原属主失败"
-                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("APFS chown 失败(\(ownResult))\(suffix)")))
+                        flagsChanged = flagResult == 0
+                        if flagResult != 0 {
+                            threeAppLogSink.append("[xattr] \(name): 清除目录 flags 失败 flags=0x\(String(originalFlags, radix: 16)) rc=\(flagResult)")
+                        }
+                    }
+                    if ownResult != 0 || modResult != 0 {
+                        let restoreOK = Self.restoreBundleMetadata(
+                            path: bundlePath,
+                            uid: originalUID,
+                            gid: originalGID,
+                            mode: originalMode,
+                            flags: originalFlags,
+                            restoreFlags: flagsChanged
+                        )
+                        let suffix = restoreOK ? "" : "；恢复原属性失败"
+                        let detail = "APFS 准备目录失败(own=\(ownResult), mod=\(modResult), flags=0x\(String(originalFlags, radix: 16)))\(suffix)"
+                        threeAppLogSink.append("[xattr] \(name): \(detail)")
+                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed(detail)))
                         continue
                     }
 
@@ -642,23 +696,19 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                     let removeResult = removexattr(bundlePath, xattrKey, 0)
                     let removeErrno = errno
 
-                    // 无论 removexattr 成功与否，都恢复原始属主。
-                    var restoreOK = true
-                    if originalUID != 501 || originalGID != 501 {
-                        let restoreResult = bundlePath.withCString { path in
-                            apfs_own(path, originalUID, originalGID)
-                        }
-                        restoreOK = restoreResult == 0
-                        if restoreOK {
-                            var afterStat = stat()
-                            restoreOK = stat(bundlePath, &afterStat) == 0 &&
-                                afterStat.st_uid == originalUID &&
-                                afterStat.st_gid == originalGID
-                        }
-                    }
+                    // 无论 removexattr 成功与否，都恢复原始属主、权限位与 flags。
+                    let restoreOK = Self.restoreBundleMetadata(
+                        path: bundlePath,
+                        uid: originalUID,
+                        gid: originalGID,
+                        mode: originalMode,
+                        flags: originalFlags,
+                        restoreFlags: flagsChanged
+                    )
 
                     if removeResult == 0 {
                         if restoreOK {
+                            threeAppLogSink.append("[xattr] \(name): 已移除限制标记")
                             results.append(AppResult(name: name, bundleID: bundleID, outcome: .removed))
                         } else {
                             results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("已移除标记但恢复属主失败(\(originalUID):\(originalGID))")))
@@ -671,8 +721,10 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         }
                     } else {
                         let reason = String(cString: strerror(removeErrno))
-                        let suffix = restoreOK ? "" : "；且恢复属主失败"
-                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("removexattr：\(reason)\(suffix)")))
+                        let suffix = restoreOK ? "" : "；且恢复原属性失败"
+                        let detail = "removexattr：\(reason)\(suffix)"
+                        threeAppLogSink.append("[xattr] \(name): \(detail) (errno=\(removeErrno), mode=\(String(originalMode, radix: 8)), flags=0x\(String(originalFlags, radix: 16)), uid=\(originalUID), gid=\(originalGID))")
+                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed(detail)))
                     }
                 }
             }

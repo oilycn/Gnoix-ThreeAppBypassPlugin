@@ -26,6 +26,8 @@ int apfs_setgid(uint64_t fs_node, uint32_t gid);
 int apfs_setmode(uint64_t fs_node, uint16_t mode);
 
 int apfs_own(const char* filename, uid_t uid, gid_t gid);
+int apfs_get_flags(const char *filename, uint32_t *out_flags);
+int apfs_set_flags(const char *filename, uint32_t flags);
 int apfs_mod(const char* filename, mode_t mode);
 
 #endif /* APFS_H */

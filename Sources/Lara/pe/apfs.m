@@ -196,6 +196,27 @@ uint64_t getvnodefor(const char *path) {
     return vnode;
 }
 
+int apfs_get_flags(const char *filename, uint32_t *out_flags) {
+    if (!out_flags) return -1;
+    uint64_t vnode = getvnodefor(filename);
+    if (vnode == (uint64_t)-1) return -1;
+    uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
+    if (!fs_node || !lara_profile_is_kptr(fs_node)) return -1;
+    *out_flags = ds_kread32(fs_node + offsetof(struct apfs_fsnode, bsd_flags));
+    return 0;
+}
+
+int apfs_set_flags(const char *filename, uint32_t flags) {
+    uint64_t vnode = getvnodefor(filename);
+    if (vnode == (uint64_t)-1) return -1;
+    uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
+    if (!fs_node || !lara_profile_is_kptr(fs_node)) return -1;
+    uint64_t addr = fs_node + offsetof(struct apfs_fsnode, bsd_flags);
+    if (!ds_kwrite32_checked(addr, flags)) return -1;
+    sync();
+    return ds_kread32(addr) == flags ? 0 : -1;
+}
+
 uint32_t apfs_getuid(uint64_t fs_node) {
     return ds_kread32(fs_node + offsetof(struct apfs_fsnode, uid));
 }
