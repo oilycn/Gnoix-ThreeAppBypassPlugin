@@ -23,7 +23,7 @@
 ## 安装
 
 1. 将 Gnoix 宿主更新到 **Build 227 或更高版本**；
-2. 将插件更新到 **1.1.0 或更高版本**（Gnoix 插件更新源会分发 `ThreeAppBypassPlugin.gnoixplugin`）；
+2. 将插件更新到 **1.1.1 或更高版本**（Gnoix 插件更新源会分发 `ThreeAppBypassPlugin.gnoixplugin`）；
 3. 在 Gnoix 中打开：**容器 → 设置 → 签名与证书 → 3 App 自动突破**，确认 Profile 状态与「安装超过限制时自动突破」已开启。
 
 设置项：

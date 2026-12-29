@@ -232,8 +232,16 @@ int apfs_own(const char* filename, uid_t uid, gid_t gid) {
         printf("(apfs) invalid fs_node for %s\n", filename);
         return -1;
     }
-    if (apfs_setuid(fs_node, uid) != 0 || apfs_setgid(fs_node, gid) != 0) {
-        printf("(apfs) kwrite uid/gid failed for %s\n", filename);
+    uint32_t old_uid = apfs_getuid(fs_node);
+    uint32_t old_gid = apfs_getgid(fs_node);
+    if (apfs_setuid(fs_node, uid) != 0) {
+        printf("(apfs) kwrite uid failed for %s\n", filename);
+        return -1;
+    }
+    if (apfs_setgid(fs_node, gid) != 0) {
+        (void)apfs_setuid(fs_node, old_uid);
+        sync();
+        printf("(apfs) kwrite gid failed for %s\n", filename);
         return -1;
     }
     

@@ -93,13 +93,14 @@ private let installThreeAppCallbacks: Void = {
 
 // MARK: - Errors
 
-private enum ThreeAppBypassError: LocalizedError {
+private enum ThreeAppBypassError: LocalizedError, Equatable {
     case alreadyRunning
     case unsupportedDevice(String)
     case profileUnavailable(String)
     case profileFetchFailed(String)
     case exploitFailed(Int32)
     case sandboxEscapeFailed(Int32)
+    case cancelled
 
     var errorDescription: String? {
         switch self {
@@ -115,6 +116,8 @@ private enum ThreeAppBypassError: LocalizedError {
             return "内核读写初始化失败（代码 \(code)）"
         case .sandboxEscapeFailed(let code):
             return "沙盒逃逸失败（代码 \(code)）"
+        case .cancelled:
+            return "3 App 突破已取消"
         }
     }
 }
@@ -135,6 +138,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
     private let kernelUUID: String
 
     private var isRunning = false
+    private var cancelRequested = false
     private var profileReady = false
     private var profileMessage = "尚未检查"
     private var sessionExploited = false
@@ -199,11 +203,12 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
 
     public func refreshProfile(allowNetwork: Bool) async throws -> GnoixThreeAppBypassStatus {
         guard beginRun() else { throw ThreeAppBypassError.alreadyRunning }
-        defer { endRun() }
         do {
             try await ensureProfile(allowNetwork: allowNetwork, forceRefresh: true)
+            endRun()
             return status()
         } catch {
+            endRun()
             throw error
         }
     }
@@ -213,6 +218,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         defer { endRun() }
         do {
             try await ensureProfile(allowNetwork: allowNetwork, forceRefresh: false)
+            try checkCancelled()
             let outcome = try await runOnWorkQueue {
                 try self.performBypassSync()
             }
@@ -220,14 +226,23 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             postStatusChanged()
             return outcome.result
         } catch {
-            recordBypassOutcome(message: error.localizedDescription, exploited: false)
+            let message = (error as? ThreeAppBypassError) == .cancelled ? "已取消" : error.localizedDescription
+            recordBypassOutcome(message: message, exploited: false)
             postStatusChanged()
             throw error
         }
     }
 
     public func cancelCurrentRun() {
-        ds_request_cancel()
+        stateLock.lock()
+        let running = isRunning
+        if running {
+            cancelRequested = true
+        }
+        stateLock.unlock()
+        if running {
+            ds_request_cancel()
+        }
     }
 
     // MARK: Run state
@@ -239,7 +254,10 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             return false
         }
         isRunning = true
+        cancelRequested = false
         stateLock.unlock()
+        // 清理上一次超时/后台取消遗留的 C 侧取消位，避免下一次执行一启动就被取消。
+        krw_clear_cancel()
         postStatusChanged()
         return true
     }
@@ -247,8 +265,21 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
     private func endRun() {
         stateLock.lock()
         isRunning = false
+        cancelRequested = false
         stateLock.unlock()
         postStatusChanged()
+    }
+
+    private func isCancellationRequested() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cancelRequested
+    }
+
+    private func checkCancelled() throws {
+        if isCancellationRequested() {
+            throw ThreeAppBypassError.cancelled
+        }
     }
 
     private func recordBypassOutcome(message: String, exploited: Bool) {
@@ -298,33 +329,40 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
 
     @discardableResult
     private func loadCachedProfile(apply: Bool) -> (Bool, String) {
-        var err = [CChar](repeating: 0, count: 256)
-        let ok: Bool = machine.withCString { m in
-            build.withCString { b in
-                lara_profile_load_cached_signed(m, b, apply, &err, err.count)
-            }
-        }
-        let detail = String(cString: err)
-        if ok {
+        _ = apply
+        // 必须通过 lara_profile_init 走完整校验：它才会设置 C 侧 gProfileReady 并检查结构不变量。
+        if lara_profile_init(nil, nil), lara_profile_ready() {
             updateProfileState(true, "已缓存签名 Profile")
             return (true, "")
-        } else {
-            let msg = detail.isEmpty ? "no-cache" : detail
-            updateProfileState(false, msg)
-            return (false, msg)
         }
+        var err = [CChar](repeating: 0, count: 256)
+        _ = machine.withCString { m in
+            build.withCString { b in
+                lara_profile_load_cached_signed(m, b, false, &err, err.count)
+            }
+        }
+        let errDetail = String(cString: err)
+        let invariantDetail = lara_profile_invariants_error().map { String(cString: $0) } ?? ""
+        let msg = !invariantDetail.isEmpty
+            ? invariantDetail
+            : (errDetail.isEmpty ? "no-cache" : errDetail)
+        updateProfileState(false, msg)
+        return (false, msg)
     }
 
     private func ensureProfile(allowNetwork: Bool, forceRefresh: Bool) async throws {
         if machine.isEmpty || build.isEmpty {
             throw ThreeAppBypassError.unsupportedDevice("无法读取机型/系统 Build")
         }
+        try checkCancelled()
         if !forceRefresh {
             let cached = try await runOnWorkQueue { self.loadCachedProfile(apply: true) }
+            try checkCancelled()
             if cached.0 { return }
         } else {
             // 手动刷新但本地缓存有效时，仍先记住缓存作为网络失败回退。
             _ = try? await runOnWorkQueue { self.loadCachedProfile(apply: true) }
+            try checkCancelled()
         }
 
         guard allowNetwork else {
@@ -337,6 +375,9 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         do {
             data = try await downloadProfileData()
         } catch {
+            if isCancellationRequested() || (error as? ThreeAppBypassError) == .cancelled {
+                throw ThreeAppBypassError.cancelled
+            }
             let cached = try await runOnWorkQueue { self.loadCachedProfile(apply: true) }
             if cached.0 {
                 updateProfileState(true, "网络获取失败，继续使用缓存 Profile（\(error.localizedDescription)）")
@@ -345,6 +386,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             updateProfileState(false, "网络获取失败：\(error.localizedDescription)")
             throw ThreeAppBypassError.profileFetchFailed(error.localizedDescription)
         }
+        try checkCancelled()
 
         let outcome: (Bool, String) = try await runOnWorkQueue {
             var err = [CChar](repeating: 0, count: 256)
@@ -416,11 +458,13 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         var lastError = "未知错误"
 
         for base in profileBaseURLs() {
+            try checkCancelled()
             guard let url = URL(string: "\(base)/profile/\(encodedMachine)/\(encodedBuild).json") else { continue }
             var request = URLRequest(url: url)
             request.timeoutInterval = 12
             do {
                 let (data, response) = try await session.data(for: request)
+                try checkCancelled()
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 200, !data.isEmpty, data.count <= 2 * 1024 * 1024 {
                     return data
@@ -440,13 +484,19 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
     // MARK: Exploit + xattr removal
 
     private func performBypassSync() throws -> (result: GnoixThreeAppBypassResult, exploited: Bool) {
+        try checkCancelled()
         // 再次核验并应用缓存 Profile，避免使用旧 Profile 状态进入内核操作。
         guard lara_profile_init(nil, nil), lara_profile_ready() else {
-            throw ThreeAppBypassError.profileUnavailable("Profile 再次校验失败")
+            let detail = lara_profile_invariants_error().map { String(cString: $0) } ?? "Profile 再次校验失败"
+            throw ThreeAppBypassError.profileUnavailable(detail)
         }
 
+        try checkCancelled()
         let runResult = ds_run()
         defer { ds_fini() }
+        if isCancellationRequested() || runResult == -99 {
+            throw ThreeAppBypassError.cancelled
+        }
         guard runResult == 0, ds_is_ready() else {
             throw ThreeAppBypassError.exploitFailed(runResult)
         }
@@ -577,7 +627,14 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         apfs_own(path, uid_t(501), gid_t(501))
                     }
                     if ownResult != 0 {
-                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("APFS chown 失败(\(ownResult))")))
+                        var restoreOK = true
+                        if originalUID != 501 || originalGID != 501 {
+                            restoreOK = bundlePath.withCString { path in
+                                apfs_own(path, originalUID, originalGID)
+                            } == 0
+                        }
+                        let suffix = restoreOK ? "" : "；恢复原属主失败"
+                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("APFS chown 失败(\(ownResult))\(suffix)")))
                         continue
                     }
 
