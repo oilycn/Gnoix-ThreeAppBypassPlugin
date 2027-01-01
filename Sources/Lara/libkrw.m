@@ -3196,10 +3196,23 @@ int krw_init(void) {
     krw_progress(0.04, "Loading ANE interface");
     uint64_t staticBase = gProfileExtra.static_kernel_base;
     uint64_t filesetBase = staticBase - 0x8000ULL;
-    NSArray *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES);
-    if (!caches.count) return -1;
-    NSString *cacheBase=[caches.firstObject stringByAppendingPathComponent:@"ThreeAppBypass"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheBase withIntermediateDirectories:YES attributes:nil error:nil];
+    // 运行期缓存 / KASLR slide 缓存放到 Application Support，避免用户清理缓存后丢失已校验 slide
+    NSArray *supportPaths=NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,NSUserDomainMask,YES);
+    if (!supportPaths.count) return -1;
+    NSString *supportBase=[supportPaths.firstObject stringByAppendingPathComponent:@"GnoixThreeAppBypass"];
+    NSString *cacheBase=[supportBase stringByAppendingPathComponent:@"runtime"];
+    NSFileManager *fmForCache=[NSFileManager defaultManager];
+    [fmForCache createDirectoryAtPath:cacheBase withIntermediateDirectories:YES attributes:nil error:nil];
+    // 一次性迁移旧版 Library/Caches/ThreeAppBypass/krw_slide_cache.txt
+    NSArray *legacyCachePaths=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES);
+    if (legacyCachePaths.count) {
+        NSString *legacyBase=[legacyCachePaths.firstObject stringByAppendingPathComponent:@"ThreeAppBypass"];
+        NSString *legacySlide=[legacyBase stringByAppendingPathComponent:@"krw_slide_cache.txt"];
+        NSString *newSlide=[cacheBase stringByAppendingPathComponent:@"krw_slide_cache.txt"];
+        if (![fmForCache fileExistsAtPath:newSlide] && [fmForCache fileExistsAtPath:legacySlide]) {
+            [fmForCache copyItemAtPath:legacySlide toPath:newSlide error:nil];
+        }
+    }
     snprintf(gDocsDir,sizeof(gDocsDir),"%s",[cacheBase fileSystemRepresentation]);
     snprintf(gTmpDir,sizeof(gTmpDir),"%s/krw_tmp",gDocsDir);
     snprintf(gLeakDir,sizeof(gLeakDir),"%s/krw_leak",gDocsDir);

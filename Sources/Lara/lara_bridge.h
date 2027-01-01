@@ -44,6 +44,9 @@ void ds_kwrite32(uint64_t address, uint32_t value);
 
 // 沙盒逃逸 + APFS ownership
 int sbx_escape(uint64_t self_proc);
+int sbx_restore_escape(void);
+int sbx_widen_active_extension(void);
+int sbx_issue_path_token(const char *path, const char *cls, int64_t *handleOut);
 void sbx_setlogcallback(ds_log_callback_t callback);
 int apfs_own(const char *filename, uid_t uid, gid_t gid);
 int apfs_mod(const char *filename, mode_t mode);

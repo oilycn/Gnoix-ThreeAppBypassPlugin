@@ -149,9 +149,13 @@ struct apfs_fsnode {
     uint32_t            snapshot_mount_data;
 };
 
-uint64_t getvnodefor(const char *path) {
+// 修复(1.2.5): vnode 必须在 fd 保持打开期间使用。旧实现 close(fd) 后返回 vnode，
+// vnode/fsnode 可能被回收复用，随后 kwrite 写已释放内存可致 panic。
+// 新接口把 fd 交给调用方，调用方完成全部 kread/kwrite 后再 close。
+static uint64_t getvnodefor_keepfd(const char *path, int *out_fd) {
+    if (out_fd) *out_fd = -1;
     int fd = open(path, O_RDONLY);
-    if (fd == -1) return -1;
+    if (fd == -1) return (uint64_t)-1;
 
     uint64_t self_proc = ds_get_our_proc();
     if (!self_proc && islcruntime()) {
@@ -192,29 +196,43 @@ uint64_t getvnodefor(const char *path) {
         return (uint64_t)-1;
     }
     
-    close(fd);
+    if (out_fd) *out_fd = fd; else close(fd);
+    return vnode;
+}
+
+uint64_t getvnodefor(const char *path) {
+    // 兼容旧调用方（仅取地址做只读探查时）；新代码请用 keepfd 路径，
+    // 且不得在返回后对 vnode/fsnode 做 kwrite。
+    int fd = -1;
+    uint64_t vnode = getvnodefor_keepfd(path, &fd);
+    if (fd >= 0) close(fd);
     return vnode;
 }
 
 int apfs_get_flags(const char *filename, uint32_t *out_flags) {
     if (!out_flags) return -1;
-    uint64_t vnode = getvnodefor(filename);
+    int fd = -1;
+    uint64_t vnode = getvnodefor_keepfd(filename, &fd);
     if (vnode == (uint64_t)-1) return -1;
     uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
-    if (!fs_node || !lara_profile_is_kptr(fs_node)) return -1;
+    if (!fs_node || !lara_profile_is_kptr(fs_node)) { close(fd); return -1; }
     *out_flags = ds_kread32(fs_node + offsetof(struct apfs_fsnode, bsd_flags));
+    close(fd);
     return 0;
 }
 
 int apfs_set_flags(const char *filename, uint32_t flags) {
-    uint64_t vnode = getvnodefor(filename);
+    int fd = -1;
+    uint64_t vnode = getvnodefor_keepfd(filename, &fd);
     if (vnode == (uint64_t)-1) return -1;
     uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
-    if (!fs_node || !lara_profile_is_kptr(fs_node)) return -1;
+    if (!fs_node || !lara_profile_is_kptr(fs_node)) { close(fd); return -1; }
     uint64_t addr = fs_node + offsetof(struct apfs_fsnode, bsd_flags);
-    if (!ds_kwrite32_checked(addr, flags)) return -1;
+    if (!ds_kwrite32_checked(addr, flags)) { close(fd); return -1; }
     sync();
-    return ds_kread32(addr) == flags ? 0 : -1;
+    int ok = ds_kread32(addr) == flags ? 0 : -1;
+    close(fd);
+    return ok;
 }
 
 uint32_t apfs_getuid(uint64_t fs_node) {
@@ -242,8 +260,9 @@ int apfs_setmode(uint64_t fs_node, uint16_t mode) {
 }
 
 int apfs_own(const char* filename, uid_t uid, gid_t gid) {
-    uint64_t vnode = getvnodefor(filename);
-    if (vnode == -1) {
+    int fd = -1;
+    uint64_t vnode = getvnodefor_keepfd(filename, &fd);
+    if (vnode == (uint64_t)-1) {
         printf("unable to get vnode: %s\n", filename);
         return -1;
     }
@@ -251,21 +270,25 @@ int apfs_own(const char* filename, uid_t uid, gid_t gid) {
     uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
     if (!fs_node || !lara_profile_is_kptr(fs_node)) {
         printf("(apfs) invalid fs_node for %s\n", filename);
+        close(fd);
         return -1;
     }
     uint32_t old_uid = apfs_getuid(fs_node);
     uint32_t old_gid = apfs_getgid(fs_node);
     if (apfs_setuid(fs_node, uid) != 0) {
         printf("(apfs) kwrite uid failed for %s\n", filename);
+        close(fd);
         return -1;
     }
     if (apfs_setgid(fs_node, gid) != 0) {
         (void)apfs_setuid(fs_node, old_uid);
         sync();
         printf("(apfs) kwrite gid failed for %s\n", filename);
+        close(fd);
         return -1;
     }
-    
+    // fd 保持到全部 kwrite 完成后再关，避免 vnode/fsnode 中途被回收。
+    close(fd);
     sync(); sync(); sync();
 
     struct stat st;
@@ -277,8 +300,9 @@ int apfs_own(const char* filename, uid_t uid, gid_t gid) {
 }
 
 int apfs_mod(const char* filename, mode_t mode) {
-    uint64_t vnode = getvnodefor(filename);
-    if (vnode == -1) {
+    int fd = -1;
+    uint64_t vnode = getvnodefor_keepfd(filename, &fd);
+    if (vnode == (uint64_t)-1) {
         printf("unable to get vnode: %s\n", filename);
         return -1;
     }
@@ -286,13 +310,15 @@ int apfs_mod(const char* filename, mode_t mode) {
     uint64_t fs_node = xpaci(ds_kread64(vnode + off_vnode_v_data));
     if (!fs_node || !lara_profile_is_kptr(fs_node)) {
         printf("(apfs) invalid fs_node for %s\n", filename);
+        close(fd);
         return -1;
     }
     if (apfs_setmode(fs_node, mode) != 0) {
         printf("(apfs) kwrite mode failed for %s\n", filename);
+        close(fd);
         return -1;
     }
-    
+    close(fd);
     sync(); sync(); sync();
 
     struct stat st;

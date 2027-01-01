@@ -129,6 +129,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
     private static let primaryProfileBase = "https://lara-f2-profiles.pages.dev/v1"
     private static let fallbackProfileBase = "https://lara-f2.pages.dev/v1"
     private static let overrideProfileBaseDefaultsKey = "GnoixThreeAppProfileBaseURL"
+    private static let metadataRecordKey = "GnoixThreeAppBypass.bundleMetadata.v1"
 
     private let stateLock = NSLock()
     private let workQueue = DispatchQueue(label: "cn.oily.gnoix.threeappbypass.work", qos: .userInitiated)
@@ -163,6 +164,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                 threeAppLogSink.append("[lifecycle] 宿主进入后台，已请求取消当前内核任务")
                 self.cancelCurrentRun()
             }
+            self.cleanupExploitSession(reason: "host-background")
         }
         // 后台检查本地缓存 Profile；不阻塞宿主启动，也不主动联网。
         workQueue.async { [weak self] in
@@ -226,8 +228,13 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             postStatusChanged()
             return outcome.result
         } catch {
+            let isCancelled = (error as? ThreeAppBypassError) == .cancelled || isCancellationRequested()
+            if isCancelled {
+                cleanupExploitSession(reason: "cancelled")
+            }
             let message = (error as? ThreeAppBypassError) == .cancelled ? "已取消" : error.localizedDescription
-            recordBypassOutcome(message: message, exploited: false)
+            let sessionAlive = ds_is_ready()
+            recordBypassOutcome(message: message, exploited: sessionAlive)
             postStatusChanged()
             throw error
         }
@@ -235,14 +242,12 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
 
     public func cancelCurrentRun() {
         stateLock.lock()
-        let running = isRunning
-        if running {
+        if isRunning {
             cancelRequested = true
-        }
-        stateLock.unlock()
-        if running {
+            // 在持锁临界区内同步请求 C 侧取消，避免与下一轮 beginRun 的清位交错
             ds_request_cancel()
         }
+        stateLock.unlock()
     }
 
     // MARK: Run state
@@ -253,11 +258,11 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             stateLock.unlock()
             return false
         }
+        // 在持锁临界区内清理上一次超时/后台取消遗留的 C 侧取消位，避免与 cancelCurrentRun 交错把新的取消请求抹掉
+        krw_clear_cancel()
         isRunning = true
         cancelRequested = false
         stateLock.unlock()
-        // 清理上一次超时/后台取消遗留的 C 侧取消位，避免下一次执行一启动就被取消。
-        krw_clear_cancel()
         postStatusChanged()
         return true
     }
@@ -463,13 +468,36 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             var request = URLRequest(url: url)
             request.timeoutInterval = 12
             do {
-                let (data, response) = try await session.data(for: request)
+                // 流式读取并限制 2MB 上限：响应头超限直接拒绝，读取中累计超限立即中止，避免被异常/劫持服务器推送超大 body
+                let maxProfileBytes = 2 * 1024 * 1024
+                let (bytes, response) = try await session.bytes(for: request)
+                if response.expectedContentLength > Int64(maxProfileBytes) {
+                    lastError = "下载 Profile 失败（响应体超过 2MB 上限）"
+                    continue
+                }
                 try checkCancelled()
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 200, !data.isEmpty, data.count <= 2 * 1024 * 1024 {
-                    return data
-                }
-                if status == 404 {
+                if status == 200 {
+                    var data = Data()
+                    data.reserveCapacity(64 * 1024)
+                    var exceeded = false
+                    for try await byte in bytes {
+                        data.append(byte)
+                        if data.count > maxProfileBytes {
+                            exceeded = true
+                            break
+                        }
+                    }
+                    try checkCancelled()
+                    if exceeded {
+                        lastError = "下载 Profile 失败（响应体超过 2MB 上限，已中止）"
+                        continue
+                    }
+                    if !data.isEmpty {
+                        return data
+                    }
+                    lastError = "下载 Profile 失败（响应为空）"
+                } else if status == 404 {
                     lastError = "该机型/系统 Build 暂无签名 Profile（HTTP 404）"
                 } else {
                     lastError = "下载 Profile 失败（HTTP \(status)）"
@@ -483,6 +511,27 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
 
     // MARK: Exploit + xattr removal
 
+    /// 清理当前已保留的内核会话（进入后台 / 取消 / 超时）
+    private func cleanupExploitSession(reason: String) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let wasReady = ds_is_ready()
+            if wasReady {
+                // 先还原 sbx ext 改写（需内核写仍可用），再释放会话。
+                sbx_restore_escape()
+                threeAppLogSink.append("[session] 释放内核读写会话（\(reason)）")
+                ds_fini()
+            }
+            self.stateLock.lock()
+            let hadSession = self.sessionExploited
+            self.sessionExploited = false
+            self.stateLock.unlock()
+            if wasReady || hadSession {
+                self.postStatusChanged()
+            }
+        }
+    }
+
     private func performBypassSync() throws -> (result: GnoixThreeAppBypassResult, exploited: Bool) {
         try checkCancelled()
         // 再次核验并应用缓存 Profile，避免使用旧 Profile 状态进入内核操作。
@@ -492,21 +541,62 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         }
 
         try checkCancelled()
-        let runResult = ds_run()
-        defer { ds_fini() }
-        if isCancellationRequested() || runResult == -99 {
-            throw ThreeAppBypassError.cancelled
-        }
-        guard runResult == 0, ds_is_ready() else {
-            throw ThreeAppBypassError.exploitFailed(runResult)
+        // 同一前台会话内成功过的内核读写会话直接复用，避免每次突破都重新执行 exploit / KASLR leak / carrier 建立
+        if ds_is_ready() {
+            threeAppLogSink.append("[session] 复用已就绪内核读写会话，跳过重复 exploit")
+        } else {
+            let runResult = ds_run()
+            if isCancellationRequested() || runResult == -99 {
+                ds_fini()
+                stateLock.lock()
+                sessionExploited = false
+                stateLock.unlock()
+                throw ThreeAppBypassError.cancelled
+            }
+            guard runResult == 0, ds_is_ready() else {
+                ds_fini()
+                stateLock.lock()
+                sessionExploited = false
+                stateLock.unlock()
+                throw ThreeAppBypassError.exploitFailed(runResult)
+            }
+            stateLock.lock()
+            sessionExploited = true
+            stateLock.unlock()
+            postStatusChanged()
         }
 
+        // 修复(1.2.5)：不再前台常驻 carrier。无论成功/失败/取消，
+        // 本轮结束先还原 sbx 改写再 ds_fini 释放内核会话。
+        // （复用已就绪会话的旧优化取消：每轮重新 ds_run，换取状态干净。）
+        defer {
+            if ds_is_ready() {
+                sbx_restore_escape()
+                ds_fini()
+                stateLock.lock()
+                sessionExploited = false
+                stateLock.unlock()
+                threeAppLogSink.append("[session] 本轮结束，已还原沙盒改写并释放内核会话")
+            }
+        }
         let sbxResult = sbx_escape(ds_get_our_proc())
-        guard sbxResult == 0 else {
+        if sbxResult == 0 || sbxResult == -2 {
+            if sbxResult == 0 {
+                threeAppLogSink.append("[sbx] 沙盒逃逸成功")
+            } else {
+                threeAppLogSink.append("[沙盒][sbx] 文件写成功但 xattr 探针受限，继续尝试扩展放宽")
+            }
+            let widenRC = sbx_widen_active_extension()
+            threeAppLogSink.append("[沙盒] Vesper-style 零长度扩展 rc=\(widenRC)")
+        } else {
             throw ThreeAppBypassError.sandboxEscapeFailed(sbxResult)
         }
 
-        let results = Self.performXattrRemoval()
+        let results = Self.performXattrRemoval(shouldCancel: { self.isCancellationRequested() })
+        // 处理期间收到取消请求时按取消语义返回（已完成的目录不回滚，但不再继续处理剩余 App）
+        if isCancellationRequested() {
+            throw ThreeAppBypassError.cancelled
+        }
         let removed = results.filter { $0.outcome == .removed }.count
         let absent = results.filter { $0.outcome == .alreadyAbsent }.count
         let failed = results.filter { !$0.outcome.isSuccess }.count
@@ -531,7 +621,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
             alreadyAbsentCount: absent,
             failedCount: failed
         )
-        return (result, true)
+        return (result, false)
     }
 
     private struct AppResult {
@@ -558,6 +648,27 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                 case .failed(let reason): return reason
                 }
             }
+        }
+    }
+
+    // 原始属主/权限/flags 落盘：多轮运行以首次记录为准，防止已改状态被当原始值。
+    private static func recordedMetadata(for path: String) -> [String: Int]? {
+        let all = UserDefaults.standard.dictionary(forKey: metadataRecordKey) as? [String: [String: Int]]
+        return all?[path]
+    }
+    private static func recordMetadataIfAbsent(path: String, uid: uid_t, gid: gid_t, mode: mode_t, flags: UInt32) {
+        var all = (UserDefaults.standard.dictionary(forKey: metadataRecordKey) as? [String: [String: Int]]) ?? [:]
+        if all[path] == nil {
+            all[path] = ["uid": Int(uid), "gid": Int(gid), "mode": Int(mode), "flags": Int(flags)]
+            UserDefaults.standard.set(all, forKey: metadataRecordKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
+    private static func clearMetadataRecord(path: String) {
+        var all = (UserDefaults.standard.dictionary(forKey: metadataRecordKey) as? [String: [String: Int]]) ?? [:]
+        if all.removeValue(forKey: path) != nil {
+            UserDefaults.standard.set(all, forKey: metadataRecordKey)
+            UserDefaults.standard.synchronize()
         }
     }
 
@@ -590,7 +701,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         return ok
     }
 
-    private static func performXattrRemoval() -> [AppResult] {
+    private static func performXattrRemoval(shouldCancel: () -> Bool) -> [AppResult] {
         let fm = FileManager.default
         let roots = [
             "/private/var/containers/Bundle/Application",
@@ -598,8 +709,9 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
         ]
         var seen = Set<String>()
         var results: [AppResult] = []
+        var cancelled = false
 
-        for root in roots {
+        rootLoop: for root in roots {
             guard let entries = try? fm.contentsOfDirectory(atPath: root) else { continue }
             for uuid in entries {
                 let dir = root + "/" + uuid
@@ -607,6 +719,11 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                 guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
                 guard let apps = try? fm.contentsOfDirectory(atPath: dir) else { continue }
                 for app in apps where app.hasSuffix(".app") {
+                    // 每个 App 处理前响应取消请求（超时或后台取消后不再继续改动剩余 App 目录的属主/权限/flags）
+                    if shouldCancel() {
+                        cancelled = true
+                        break rootLoop
+                    }
                     let bundlePath = dir + "/" + app
                     let normalized = bundlePath.hasPrefix("/private/")
                         ? String(bundlePath.dropFirst(8))
@@ -642,6 +759,55 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         continue
                     }
 
+                    // 自研实验：在改动 APFS 之前，先直接尝试 removexattr；失败则对目标 bundle
+                    // 申请/consume 真实 sandbox token（含 /var 与 /private/var 两种路径）再重试。
+                    var preRemoved = false
+                    var preAlready = false
+                    errno = 0
+                    let directPre = removexattr(bundlePath, xattrKey, 0)
+                    let directPreErrno = errno
+                    threeAppLogSink.append("[沙盒][xattr] \(name): 预尝试直接 removexattr rc=\(directPre) errno=\(directPreErrno)")
+                    if directPre == 0 {
+                        preRemoved = true
+                    } else if directPreErrno == ENOATTR {
+                        preAlready = true
+                    } else {
+                        let classes = ["com.apple.app-sandbox.read-write",
+                                       "com.apple.security.exception.files.absolute-path.read-write"]
+                        var altPath = bundlePath
+                        if altPath.hasPrefix("/private/") { altPath = String(altPath.dropFirst(8)) }
+                        for tryPath in [bundlePath, altPath] {
+                            for cls in classes {
+                                var handle: Int64 = -1
+                                let trc = tryPath.withCString { p in
+                                    cls.withCString { c in sbx_issue_path_token(p, c, &handle) }
+                                }
+                                if trc == 0 {
+                                    errno = 0
+                                    let r = tryPath.withCString { removexattr($0, xattrKey, 0) }
+                                    let e = errno
+                                    threeAppLogSink.append("[沙盒][xattr] \(name): token \(cls) path=\(tryPath) handle=\(handle) remove rc=\(r) errno=\(e)")
+                                    if r == 0 { preRemoved = true; break }
+                                    if e == ENOATTR { preAlready = true; break }
+                                } else {
+                                    threeAppLogSink.append("[沙盒][xattr] \(name): token \(cls) path=\(tryPath) 申请失败 rc=\(trc)")
+                                }
+                            }
+                            if preRemoved || preAlready { break }
+                        }
+                    }
+                    if preRemoved {
+                        Self.clearMetadataRecord(path: bundlePath)
+                        threeAppLogSink.append("[xattr] \(name): 已通过沙盒扩展直接移除限制标记")
+                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .removed))
+                        continue
+                    }
+                    if preAlready {
+                        Self.clearMetadataRecord(path: bundlePath)
+                        results.append(AppResult(name: name, bundleID: bundleID, outcome: .alreadyAbsent))
+                        continue
+                    }
+
                     // 记录原始属主，改动后必须恢复，避免永久改变 App 包目录权限。
                     var pathStat = stat()
                     guard stat(bundlePath, &pathStat) == 0 else {
@@ -649,10 +815,17 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("stat 失败：\(reason)")))
                         continue
                     }
-                    let originalUID = uid_t(pathStat.st_uid)
-                    let originalGID = gid_t(pathStat.st_gid)
-                    let originalMode = mode_t(pathStat.st_mode)
-                    let originalFlags = UInt32(pathStat.st_flags)
+                    // 以落盘记录为准（首次记录后不覆盖），无记录才用当前 stat 并落盘。
+                    Self.recordMetadataIfAbsent(path: bundlePath,
+                                                uid: uid_t(pathStat.st_uid),
+                                                gid: gid_t(pathStat.st_gid),
+                                                mode: mode_t(pathStat.st_mode),
+                                                flags: UInt32(pathStat.st_flags))
+                    let recorded = Self.recordedMetadata(for: bundlePath)
+                    let originalUID = uid_t(recorded?["uid"] ?? Int(pathStat.st_uid))
+                    let originalGID = gid_t(recorded?["gid"] ?? Int(pathStat.st_gid))
+                    let originalMode = mode_t(recorded?["mode"] ?? Int(pathStat.st_mode))
+                    let originalFlags = UInt32(recorded?["flags"] ?? Int(pathStat.st_flags))
                     // UF_IMMUTABLE / UF_APPEND / SF_IMMUTABLE / SF_APPEND / SF_RESTRICTED
                     let blockingFlagMask: UInt32 = 0x0000_0002 | 0x0000_0004 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000
                     let flagsToClear = originalFlags & blockingFlagMask
@@ -666,12 +839,14 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         apfs_mod(path, mode_t(S_IFDIR | 0o755))
                     } : -1
                     var flagsChanged = false
+                    var flagsClearFailed = false
                     if ownResult == 0 && modResult == 0 && flagsToClear != 0 {
                         let newFlags = originalFlags & ~flagsToClear
                         let flagResult = bundlePath.withCString { path in
                             apfs_set_flags(path, newFlags)
                         }
                         flagsChanged = flagResult == 0
+                        flagsClearFailed = flagResult != 0
                         if flagResult != 0 {
                             threeAppLogSink.append("[xattr] \(name): 清除目录 flags 失败 flags=0x\(String(originalFlags, radix: 16)) rc=\(flagResult)")
                         }
@@ -708,6 +883,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
 
                     if removeResult == 0 {
                         if restoreOK {
+                            Self.clearMetadataRecord(path: bundlePath)
                             threeAppLogSink.append("[xattr] \(name): 已移除限制标记")
                             results.append(AppResult(name: name, bundleID: bundleID, outcome: .removed))
                         } else {
@@ -715,6 +891,7 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                         }
                     } else if removeErrno == ENOATTR {
                         if restoreOK {
+                            Self.clearMetadataRecord(path: bundlePath)
                             results.append(AppResult(name: name, bundleID: bundleID, outcome: .alreadyAbsent))
                         } else {
                             results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed("恢复属主失败(\(originalUID):\(originalGID))")))
@@ -722,12 +899,15 @@ public final class ThreeAppBypassProvider: NSObject, GnoixThreeAppBypassProvidin
                     } else {
                         let reason = String(cString: strerror(removeErrno))
                         let suffix = restoreOK ? "" : "；且恢复原属性失败"
-                        let detail = "removexattr：\(reason)\(suffix)"
+                        let detail = (flagsClearFailed ? "清除目录 flags 失败；" : "") + "removexattr：\(reason)\(suffix)"
                         threeAppLogSink.append("[xattr] \(name): \(detail) (errno=\(removeErrno), mode=\(String(originalMode, radix: 8)), flags=0x\(String(originalFlags, radix: 16)), uid=\(originalUID), gid=\(originalGID))")
                         results.append(AppResult(name: name, bundleID: bundleID, outcome: .failed(detail)))
                     }
                 }
             }
+        }
+        if cancelled {
+            threeAppLogSink.append("[xattr] 收到取消请求，已中止剩余应用处理（已处理 \(results.count) 个）")
         }
 
         sync()

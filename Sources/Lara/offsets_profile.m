@@ -180,9 +180,11 @@ const char *lara_profile_selected_source(void) { return gSelSource; }
 const char *lara_profile_cache_dir(void) {
     static char dir[PATH_MAX];
     if (!dir[0]) {
-        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        // 持久化到 Application Support，避免用户清理 App 缓存后丢失离线签名 Profile
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
         NSString *base = paths.count ? paths[0] : NSTemporaryDirectory();
-        NSString *d = [base stringByAppendingPathComponent:@"offsets_profiles"];
+        NSString *d = [[[base stringByAppendingPathComponent:@"GnoixThreeAppBypass"]
+                        stringByAppendingPathComponent:@"offsets_profiles"] copy];
         [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
         strncpy(dir, d.UTF8String ?: "", sizeof(dir) - 1);
     }
@@ -194,8 +196,21 @@ const char *lara_profile_cached_path(const char *machine, const char *build) {
     if (!machine) machine = "";
     if (!build) build = "";
     NSString *name = [NSString stringWithFormat:@"%s-%s.signed.v4.json", machine, build];
-    NSString *full = [[NSString stringWithUTF8String:lara_profile_cache_dir()]
-                      stringByAppendingPathComponent:name];
+    NSString *cacheDir = [NSString stringWithUTF8String:lara_profile_cache_dir()];
+    NSString *full = [cacheDir stringByAppendingPathComponent:name];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:full]) {
+        // 从旧版 Library/Caches/offsets_profiles 自动迁移一次，兼容升级与清理缓存前已下载的 Profile
+        NSArray<NSString *> *legacyCaches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        if (legacyCaches.count) {
+            NSString *legacyFull = [[legacyCaches[0] stringByAppendingPathComponent:@"offsets_profiles"]
+                                    stringByAppendingPathComponent:name];
+            if ([fm fileExistsAtPath:legacyFull]) {
+                [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+                [fm copyItemAtPath:legacyFull toPath:full error:nil];
+            }
+        }
+    }
     strncpy(path, full.UTF8String ?: "", sizeof(path) - 1);
     return path;
 }

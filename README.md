@@ -23,7 +23,7 @@
 ## 安装
 
 1. 将 Gnoix 宿主更新到 **Build 227 或更高版本**；
-2. 将插件更新到 **1.1.2 或更高版本**（Gnoix 插件更新源会分发 `ThreeAppBypassPlugin.gnoixplugin`）；
+2. 将插件更新到 **1.2.8 或更高版本**（Gnoix 插件更新源会分发 `ThreeAppBypassPlugin.gnoixplugin`）；
 3. 在 Gnoix 中打开：**容器 → 设置 → 签名与证书 → 3 App 自动突破**，确认 Profile 状态与「安装超过限制时自动突破」已开启。
 
 设置项：
@@ -58,7 +58,8 @@ cp ThreeAppBypassPlugin/ThreeAppBypassPlugin-Info.plist PluginSupport/ThreeAppBy
 - 限制标记是 installd 写入 App 包目录的扩展属性 `com.apple.installd.validatedByFreeProfile`，免费 Apple ID 签名应用会被计入 3 个独立安装名额；
 - 插件只对确实含有该 xattr 的应用执行 APFS ownership 变更与删除，完成后恢复原始属主；
 - 每次新安装/续签一批应用后系统可能重新写入标记，因此后续安装再次触发宿主自动调用；
-- 沙盒逃逸作用于当前 Gnoix 宿主进程，直到进程退出；内核操作每次运行后都会调用 `ds_fini()` 清理 carrier，但仍建议重启宿主还原沙盒；
+- 沙盒逃逸作用于当前 Gnoix 宿主进程；1.2.8 起尝试将已逃逸的 read-write extension 置为零长度并 consume 目标路径 token，优先尝试直接删除 xattr
+- 每次运行结束会还原沙盒扩展改写并调用 `ds_fini()` 清理内核会话/carrier，但仍建议重启宿主还原沙盒；
 - 不解除 10 个 App ID 上限，也不延长 7 天签名有效期。
 
 ## 许可
